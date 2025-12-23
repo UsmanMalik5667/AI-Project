@@ -1,0 +1,206 @@
+import os
+import cv2
+import time
+import numpy as np
+import matplotlib.pyplot as plt
+from skimage.feature import hog
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import confusion_matrix, classification_report, roc_curve, auc
+from sklearn.preprocessing import label_binarize
+from sklearn.naive_bayes import GaussianNB
+from sklearn.svm import SVC
+
+# =========================
+# DATASET PATH (COLAB)
+# =========================
+DATASET_PATH = "/content/drive/MyDrive"
+
+CLASSES = {
+    "NORMAL": 0,
+    "PNEUMONIA_BACTERIAL": 1,
+    "PNEUMONIA_VIRAL": 2
+}
+
+# =========================
+# LOAD IMAGES
+# =========================
+def load_images(base_path, img_size=(256,256)):
+    X, y = [], []
+    for folder, label in CLASSES.items():
+        folder_path = os.path.join(base_path, folder)
+        for img_name in os.listdir(folder_path):
+            img = cv2.imread(os.path.join(folder_path, img_name), 0)
+            if img is None:
+                continue
+            img = cv2.resize(img, img_size)
+            X.append(img)
+            y.append(label)
+    return np.array(X), np.array(y)
+
+# =========================
+# FEATURE EXTRACTION
+# =========================
+def statistical_features(img):
+    mean = np.mean(img)
+    var = np.var(img)
+    entropy = -np.sum((img/255)*np.log2((img/255)+1e-9))
+    return [mean, var, entropy]
+
+def glcm_features(img):
+    glcm = np.zeros((256,256))
+    for i in range(img.shape[0]-1):
+        for j in range(img.shape[1]-1):
+            glcm[img[i,j], img[i,j+1]] += 1
+    glcm /= np.sum(glcm) + 1e-9
+    contrast = np.sum([(i-j)**2 * glcm[i,j] for i in range(256) for j in range(256)])
+    energy = np.sum(glcm**2)
+    return [contrast, energy]
+
+def extract_features(images):
+    features = []
+    for img in images:
+        f = []
+        f.extend(statistical_features(img))
+        f.extend(glcm_features(img))
+        f.extend(hog(img,
+                     pixels_per_cell=(16,16),
+                     cells_per_block=(2,2),
+                     visualize=False))
+        features.append(f)
+    return np.array(features)
+
+# =========================
+# NORMALIZATION + PCA
+# =========================
+def normalize(X):
+    return (X - np.mean(X,axis=0)) / (np.std(X,axis=0)+1e-9)
+
+def pca(X, k=50):
+    Xc = X - np.mean(X,axis=0)
+    cov = np.cov(Xc, rowvar=False)
+    eig_val, eig_vec = np.linalg.eigh(cov)
+    idx = np.argsort(eig_val)[::-1]
+    eig_val, eig_vec = eig_val[idx], eig_vec[:,idx]
+    explained = np.cumsum(eig_val)/np.sum(eig_val)
+    return Xc @ eig_vec[:,:k], explained
+
+# =========================
+# LOGISTIC REGRESSION (SCRATCH)
+# =========================
+def softmax(z):
+    exp = np.exp(z - np.max(z,axis=1,keepdims=True))
+    return exp / np.sum(exp,axis=1,keepdims=True)
+
+def train_logistic(X,y,lr=0.01,epochs=1500):
+    C = len(np.unique(y))
+    W = np.random.randn(X.shape[1],C)
+    y_oh = np.eye(C)[y]
+    for _ in range(epochs):
+        probs = softmax(X@W)
+        grad = X.T@(probs-y_oh)/X.shape[0]
+        W -= lr*grad
+    return W
+
+def predict_lr(X,W):
+    return np.argmax(softmax(X@W),axis=1)
+
+# =========================
+# PIPELINE
+# =========================
+print("Loading dataset...")
+images, labels = load_images(DATASET_PATH)
+
+print("Extracting features...")
+features = normalize(extract_features(images))
+features, variance = pca(features)
+
+# PCA Plot
+plt.figure()
+plt.plot(variance)
+plt.title("PCA Explained Variance")
+plt.xlabel("Components")
+plt.ylabel("Cumulative Variance")
+plt.show()
+
+splits = [0.4, 0.3, 0.2]
+split_names = ["60-40", "70-30", "80-20"]
+
+acc_lr, acc_nb, acc_svm = [], [], []
+time_lr, time_nb, time_svm = [], [], []
+
+for split in splits:
+    Xtr,Xte,ytr,yte = train_test_split(
+        features, labels,
+        test_size=split,
+        stratify=labels,
+        random_state=42
+    )
+
+    # Logistic Regression
+    t0 = time.time()
+    W = train_logistic(Xtr,ytr)
+    time_lr.append(time.time()-t0)
+    acc_lr.append(np.mean(predict_lr(Xte,W)==yte))
+
+    # Naive Bayes
+    t0 = time.time()
+    nb = GaussianNB()
+    nb.fit(Xtr,ytr)
+    time_nb.append(time.time()-t0)
+    acc_nb.append(nb.score(Xte,yte))
+
+    # SVM
+    t0 = time.time()
+    svm = SVC(probability=True)
+    svm.fit(Xtr,ytr)
+    time_svm.append(time.time()-t0)
+    acc_svm.append(svm.score(Xte,yte))
+
+# =========================
+# REQUIRED PLOTS
+# =========================
+
+# Accuracy vs Split
+plt.figure()
+plt.plot(split_names, acc_lr, label="Logistic Regression")
+plt.plot(split_names, acc_nb, label="Naive Bayes")
+plt.plot(split_names, acc_svm, label="SVM")
+plt.ylabel("Accuracy")
+plt.title("Accuracy vs Train-Test Split")
+plt.legend()
+plt.show()
+
+# Training Time
+plt.figure()
+plt.bar(["LR","NB","SVM"],
+        [np.mean(time_lr),np.mean(time_nb),np.mean(time_svm)])
+plt.ylabel("Seconds")
+plt.title("Training Time Comparison")
+plt.show()
+
+# Confusion Matrix + ROC (80/20 split)
+y_pred = predict_lr(Xte,W)
+cm = confusion_matrix(yte,y_pred)
+
+plt.figure()
+plt.imshow(cm)
+plt.title("Confusion Matrix (Logistic Regression)")
+plt.colorbar()
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
+plt.show()
+
+y_bin = label_binarize(yte, classes=[0,1,2])
+probs = softmax(Xte@W)
+
+plt.figure()
+for i in range(3):
+    fpr,tpr,_ = roc_curve(y_bin[:,i], probs[:,i])
+    plt.plot(fpr,tpr,label=f"Class {i} AUC={auc(fpr,tpr):.2f}")
+plt.legend()
+plt.title("ROC Curve")
+plt.show()
+
+print("\nFINAL CLASSIFICATION REPORT (80/20):\n")
+print(classification_report(yte,y_pred,
+      target_names=["NORMAL","BACTERIAL","VIRAL"]))
